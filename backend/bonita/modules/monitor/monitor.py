@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 from threading import Lock
 from pathlib import Path
 from typing import Dict, Literal, Optional, Tuple
+from sqlalchemy import or_
 from watchdog.events import FileSystemEvent
 from watchdog.observers import Observer, ObserverType
 
@@ -23,6 +24,12 @@ logger = logging.getLogger(__name__)
 
 # 同一文件投递后的短窗口去重，挡住 delay() 与落库之间的 modified 风暴
 _ENQUEUE_TTL = 15.0
+
+
+def _at_or_inside(column, path: str):
+    """路径等于 path，或位于 path 目录之内。避免删除目录 A 时误匹配同级的 A.mp4。"""
+    path = path.rstrip(os.sep)
+    return or_(column == path, column.startswith(path + os.sep, autoescape=True))
 
 
 class MonitorService(metaclass=Singleton):
@@ -300,7 +307,7 @@ class MonitorService(metaclass=Singleton):
         """Update records for deleted files in source folder"""
         try:
             with SessionFactory() as session:
-                records = session.query(TransRecords).filter(TransRecords.srcpath.startswith(path)).all()
+                records = session.query(TransRecords).filter(_at_or_inside(TransRecords.srcpath, path)).all()
                 for record in records:
                     logger.info(f"Updating deleted source record: {record.srcpath}")
                     record.srcdeleted = True
@@ -329,7 +336,7 @@ class MonitorService(metaclass=Singleton):
         """处理输出文件夹中文件删除的逻辑，更新deadtime"""
         try:
             with SessionFactory() as session:
-                records = session.query(TransRecords).filter(TransRecords.destpath.startswith(path)).all()
+                records = session.query(TransRecords).filter(_at_or_inside(TransRecords.destpath, path)).all()
                 for record in records:
                     logger.info(f"Setting deadtime for record: {record.destpath}")
                     record.deadtime = datetime.now() + timedelta(days=7)

@@ -64,24 +64,33 @@ def findAllFilesWithSuffix(root, suffix, escape_folder: list[str] = [], escape_f
     return result
 
 
-def has_video_files(directory_path: str) -> bool:
-    """检查目录中是否存在视频文件
+def has_video_files(directory_path: str, ignore_paths=()) -> bool:
+    """目录中（含子目录）是否还有视频，或尚未下载完成的文件
+
+    用于决定能否删除整个目录，所以读取失败时返回 True，宁可不删。
 
     Args:
         directory_path: 要检查的目录路径
-
-    Returns:
-        bool: 如果目录中存在视频文件返回True，否则返回False
+        ignore_paths: 不计入的文件完整路径
     """
-    if not os.path.exists(directory_path) or not os.path.isdir(directory_path):
-        logger.warning(f"Directory does not exist or is not a directory: {directory_path}")
+    if not os.path.isdir(directory_path):
         return False
+    ignored = {os.path.normpath(p) for p in ignore_paths}
+
+    def _raise(error):
+        raise error
+
     try:
-        video_files = findAllFilesWithSuffix(directory_path, video_type)
-        return len(video_files) > 0
-    except Exception as e:
-        logger.error(f"Error checking for video files in directory {directory_path}: {str(e)}")
-        # 如果检查出错，默认返回True以防止误删
+        for path, dirs, files in os.walk(directory_path, onerror=_raise):
+            dirs[:] = [d for d in dirs if d != '@eaDir']
+            for name in files:
+                if not is_video_file(name) and not is_incomplete_download(name):
+                    continue
+                if os.path.normpath(os.path.join(path, name)) not in ignored:
+                    return True
+        return False
+    except OSError as e:
+        logger.error(f"检查目录失败，按仍有视频处理: {directory_path}: {e}")
         return True
 
 
@@ -210,28 +219,68 @@ def remove_previous_output(old_path: str, new_path: str = ""):
         logger.warning(f"清理空目录失败 {folder}: {e}")
 
 
-def cleanFilebyFilter(root, filter):
-    """ 根据过滤名删除文件
+def remove_media_file(file_path: str, protected_folders=()):
+    """删除一个视频文件和只属于它的旁边文件，再清理不再有视频的所在目录。
 
-    只当前目录,不递归删除
-    未含分集标识的filter不能删除带有分集标识的文件
+    视频只按完整路径删除，同目录的其他视频一律不动。
+    旁边文件（NFO、海报、字幕）如果也属于同目录的另一个视频，则保留。
+
+    Args:
+        file_path: 视频文件完整路径
+        protected_folders: 任务根目录。这些目录及其上级目录不会被删除
     """
+    if not file_path:
+        return
+    file_path = os.path.abspath(file_path)
+    folder, filename = os.path.split(file_path)
+    stem = os.path.splitext(filename)[0]
+    if not stem or not os.path.isdir(folder):
+        return
+    if os.path.isdir(file_path) and not os.path.islink(file_path):
+        logger.warning(f"路径是目录，不删除: {file_path}")
+        return
+
     try:
-        dirs = os.scandir(root)
-        for file in dirs:
-            filename = file.name
-            fullpath = file.path
-            if file.is_file():
-                if not filename.startswith(filter):
-                    continue
-                # 未含分集标识的filter不能删除带有分集标识的文件
-                if RE_PART_MARKER.search(filename) and not RE_PART_MARKER.search(filter):
-                    continue
-                logger.info("clean file [{}]".format(fullpath))
-                os.remove(fullpath)
-    except Exception as e:
-        logger.error(f"[-] cleanFilebyFilter failed {root} {filter}")
-        logger.error(e)
+        if os.path.lexists(file_path):
+            os.remove(file_path)
+            logger.info(f"clean file [{file_path}]")
+        names = [entry.name for entry in os.scandir(folder) if entry.is_file()]
+    except OSError as e:
+        logger.error(f"删除文件失败，保留旁边文件和目录 {file_path}: {e}")
+        return
+
+    other_stems = []
+    for name in names:
+        # 未完成的文件形如 xxx.mp4.!qB，先去掉临时后缀
+        video_name = os.path.splitext(name)[0] if is_incomplete_download(name) else name
+        if is_video_file(video_name):
+            other_stems.append(os.path.splitext(video_name)[0])
+    for name in names:
+        if is_video_file(name) or not attached_to_stem(name, stem):
+            continue
+        if RE_PART_MARKER.search(name) and not RE_PART_MARKER.search(stem):
+            continue
+        if any(len(other) >= len(stem) and attached_to_stem(name, other) for other in other_stems):
+            continue
+        path = os.path.join(folder, name)
+        try:
+            os.remove(path)
+            logger.info(f"clean file [{path}]")
+        except OSError as e:
+            logger.warning(f"删除旁边文件失败 {path}: {e}")
+
+    if any(is_same_or_inside(protected, folder) for protected in protected_folders):
+        return
+    if not has_video_files(folder):
+        logger.info(f"Removing folder without videos: {folder}")
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def is_same_or_inside(path: str, folder: str) -> bool:
+    """path 是否就是 folder，或位于 folder 之内。按目录层级比较，不做名称前缀匹配。"""
+    path = os.path.normpath(path)
+    folder = os.path.normpath(folder)
+    return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
 
 
 def moveSubs(srcfolder, destfolder, basename, newname, saved=True):

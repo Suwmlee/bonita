@@ -128,6 +128,12 @@ class TransmissionClient(BaseDownloadClient, metaclass=Singleton):
             torrents_info.append(info)
         return torrents_info
 
+    def getTorrentFiles(self, torrent_id: Union[int, str]) -> List[str]:
+        if not self.trsession:
+            raise RuntimeError("Transmission is not connected")
+        torrent = self.trsession.get_torrent(torrent_id, arguments=["files", "priorities", "wanted"])
+        return [file.name for file in torrent.get_files()]
+
     def deleteTorrent(self, torrent_id: Union[int, str], delete: bool = False) -> None:
         """Remove a torrent
 

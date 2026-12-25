@@ -1,6 +1,6 @@
 import logging
 import os
-from typing import Dict, List, Tuple
+from typing import Dict, Iterable, List, Tuple
 
 from sqlalchemy.orm import Session
 
@@ -78,37 +78,63 @@ class DownloaderService:
             loaded.extend(self._cached_torrents[client])
         return loaded
 
+    def _has_records_inside(self, folder: str) -> bool:
+        """目录内是否有现存记录的源文件。只查数据库，挂载掉线读不到文件时仍然有效。"""
+        return self.session.query(TransRecords.id).filter(
+            TransRecords.srcpath.startswith(folder + os.sep, autoescape=True)
+        ).first() is not None
+
     def delete_torrent_by_record(
         self,
         record: TransRecords,
         check_video_files: bool = True,
+        deleting_paths: Iterable[str] = (),
     ) -> Tuple[int, int]:
+        """删除记录源文件对应的种子。记录本身须已从数据库删除。
+
+        种子必须包含这个源文件，且不包含其他记录的源文件；无法核对时跳过。
+
+        Args:
+            record: 转移记录
+            check_video_files: 种子目录里还有其他视频时跳过
+            deleting_paths: 同一批正在删除的源文件，不算作其他视频
+        """
         if not self.is_enabled() or not record.srcpath:
             return 0, 0
 
         deleted_count = 0
         skipped_count = 0
+        ignore_paths = {record.srcpath, *deleting_paths}
         for client in self._clients:
             torrents = client.searchByPath(
                 record.srcpath,
                 cached_torrents=self._cached_torrents.get(client),
             )
             for torrent in torrents:
-                if check_video_files:
-                    downfolder = os.path.join(torrent.downloadDir, torrent.name)
-                    torrent_directory = client.map_path(downfolder, inverse=True)
-                    if torrent_directory and has_video_files(torrent_directory):
-                        logger.warning(
-                            "Skipping deletion of torrent with video files: %s at %s",
-                            torrent.name,
-                            torrent_directory,
-                        )
-                        skipped_count += 1
-                        continue
+                content_path = client.local_content_path(torrent)
+                try:
+                    if not client.contains_file(torrent, record.srcpath):
+                        reason = "种子不包含该源文件"
+                    elif self._has_records_inside(content_path):
+                        reason = "种子包含其他记录的源文件"
+                    elif check_video_files and has_video_files(content_path, ignore_paths):
+                        reason = "种子目录还有其他视频"
+                    else:
+                        reason = ""
+                except Exception as e:
+                    reason = f"无法核对种子文件: {e}"
+                if reason:
+                    logger.warning("跳过删除种子 %s (%s): %s", torrent.name, content_path, reason)
+                    skipped_count += 1
+                    continue
 
-                logger.info("Deleting torrent: %s", torrent.name)
+                logger.info("Deleting torrent: %s at %s", torrent.name, content_path)
                 client.deleteTorrent(torrent.id, delete=True)
                 deleted_count += 1
+                # 同一批的其他记录可能属于同一个种子，避免重复删除
+                cached = self._cached_torrents.get(client, [])
+                if torrent in cached:
+                    cached.remove(torrent)
 
         return deleted_count, skipped_count
 
@@ -125,8 +151,9 @@ class DownloaderService:
 
         total_deleted = 0
         total_skipped = 0
+        deleting_paths = [record.srcpath for record in records if record.srcpath]
         for record in records:
-            deleted, skipped = self.delete_torrent_by_record(record, check_video_files)
+            deleted, skipped = self.delete_torrent_by_record(record, check_video_files, deleting_paths)
             total_deleted += deleted
             total_skipped += skipped
         return total_deleted, total_skipped

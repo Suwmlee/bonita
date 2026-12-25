@@ -10,9 +10,10 @@ from bonita.db.models.record import TransRecords
 from bonita.db.models.extrainfo import ExtraInfo
 from bonita.db.models.mediaitem import MediaItem
 from bonita.db.models.metadata import Metadata
+from bonita.db.models.task import TransferConfig
 from bonita.modules.media_service.record_link import relink_record_for_number
 from bonita.utils.numbers import normalize_number
-from bonita.utils.filehelper import cleanFilebyFilter, cleanFolderWithoutSuffix, video_type
+from bonita.utils.filehelper import remove_media_file
 
 logger = logging.getLogger(__name__)
 
@@ -580,7 +581,8 @@ class RecordService:
                 self.session.delete(transfer_record)
                 self.session.commit()
                 # 文件系统操作放到后台线程，避免网络挂载路径阻塞请求
-                self._clean_files_async(dest_path)
+                if not self._dest_used_by_other_record(dest_path, record_id):
+                    self._clean_files_async(dest_path)
                 self._clean_files_async(src_path)
             else:
                 logger.info(f"标记删除记录: {record_name}")
@@ -596,7 +598,8 @@ class RecordService:
                 }
                 self.update_record(transfer_record, reset_dict)
                 # 文件系统操作放到后台线程，避免网络挂载路径阻塞请求
-                self._clean_files_async(dest_path)
+                if not self._dest_used_by_other_record(dest_path, record_id):
+                    self._clean_files_async(dest_path)
 
             deleted_count += 1
 
@@ -689,6 +692,31 @@ class RecordService:
 
         return records_to_cleanup
 
+    def _dest_used_by_other_record(self, dest_path: str, record_id: int) -> bool:
+        """目标文件是否仍被其他未删除的记录使用。
+
+        目标文件丢失的记录会带上 deadtime，之后清理工具会连源文件一起强制删除，
+        所以不能因为删除这条记录而删掉其他记录的目标文件。
+        """
+        if not dest_path:
+            return False
+        other = self.session.query(TransRecords.id).filter(
+            TransRecords.destpath == dest_path,
+            TransRecords.id != record_id,
+            TransRecords.deleted.isnot(True),
+        ).first()
+        if other:
+            logger.info(f"目标文件仍被记录 {other.id} 使用，保留: {dest_path}")
+            return True
+        return False
+
+    def _protected_folders(self) -> List[str]:
+        """所有任务的根目录，清理空目录时不能删除。"""
+        rows = self.session.query(
+            TransferConfig.source_folder, TransferConfig.output_folder, TransferConfig.failed_folder
+        ).all()
+        return [folder for row in rows for folder in row if folder]
+
     def _clean_files_async(self, file_path: str) -> None:
         """在后台守护线程中异步清理文件，避免网络挂载路径阻塞请求
 
@@ -697,20 +725,4 @@ class RecordService:
         """
         if not file_path:
             return
-        t = Thread(target=self._clean_files, args=(file_path,), daemon=True)
-        t.start()
-
-    def _clean_files(self, file_path: str) -> None:
-        """清理文件及相关文件
-
-        Args:
-            file_path: 文件路径
-        """
-        if not file_path:
-            return
-
-        clean_folder = os.path.dirname(file_path)
-        name_filter = os.path.splitext(os.path.basename(file_path))[0]
-
-        cleanFilebyFilter(clean_folder, name_filter)
-        cleanFolderWithoutSuffix(clean_folder, video_type)
+        Thread(target=remove_media_file, args=(file_path, self._protected_folders()), daemon=True).start()

@@ -97,6 +97,11 @@ class QBittorrentClient(BaseDownloadClient, metaclass=Singleton):
             result.append(info)
         return result
 
+    def getTorrentFiles(self, torrent_id: Union[int, str]) -> List[str]:
+        if not self.session:
+            raise RuntimeError("qBittorrent is not connected")
+        return [file.name for file in self.session.torrents_files(torrent_hash=str(torrent_id))]
+
     def deleteTorrent(self, torrent_id: Union[int, str], delete: bool = False) -> None:
         if not self.session or not torrent_id:
             return
